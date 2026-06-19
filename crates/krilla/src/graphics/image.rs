@@ -133,10 +133,26 @@ struct PngRepr {
     palette: Option<Vec<u8>>,
 }
 
+/// An alpha PNG embedded by de-interleaving its filtered scanlines into a color
+/// image plus a soft mask, without un-filtering the pixels (see
+/// `png_deinterleave_alpha`). Both streams are already deflated and still carry
+/// PNG-filtered data, so they're emitted with `/Predictor 15`.
+struct PngAlphaRepr {
+    /// Deflated, still-filtered color stream (grayscale or RGB).
+    color: Vec<u8>,
+    /// Deflated, still-filtered alpha stream (the soft mask).
+    alpha: Vec<u8>,
+    /// Number of color components: 1 (grayscale) or 3 (RGB).
+    colors: u8,
+    /// Image width in pixels (the predictor's `/Columns`).
+    columns: u32,
+}
+
 enum Repr {
     Sampled(SampledRepr),
     Jpeg(JpegRepr),
     Png(PngRepr),
+    PngAlpha(PngAlphaRepr),
 }
 
 impl Repr {
@@ -145,6 +161,8 @@ impl Repr {
             Repr::Sampled(s) => s.bits_per_component,
             Repr::Jpeg(j) => j.bits_per_component,
             Repr::Png(p) => p.bits_per_component,
+            // Alpha passthrough only handles 8-bit images.
+            Repr::PngAlpha(_) => BitsPerComponent::Eight,
         }
     }
 }
@@ -234,12 +252,7 @@ impl Image {
         // Embed eligible PNGs losslessly without decoding (see `png_passthrough`).
         // The metadata computed above matches such PNGs exactly, since they need
         // no expansion. Everything else is decoded as before.
-        let inner = match png_passthrough(data.as_ref())
-            .filter(|repr| repr.palette.is_none() || metadata.icc.is_none())
-        {
-            Some(repr) => Deferred::new(move || Ok(Repr::Png(repr))),
-            None => Deferred::new(move || decode_png(data.as_ref())),
-        };
+        let inner = png_inner(data, metadata.icc.is_none());
 
         Ok(Self(Arc::new(ImageRepr {
             inner,
@@ -261,12 +274,7 @@ impl Image {
         metadata.icc =
             icc_profile.and_then(|d| get_icc_profile_type(d.as_ref(), metadata.color_space));
 
-        let inner = match png_passthrough(data.as_ref())
-            .filter(|repr| repr.palette.is_none() || metadata.icc.is_none())
-        {
-            Some(repr) => Deferred::new(move || Ok(Repr::Png(repr))),
-            None => Deferred::new(move || decode_png(data.as_ref())),
-        };
+        let inner = png_inner(data, metadata.icc.is_none());
 
         Ok(Self(Arc::new(ImageRepr {
             inner,
@@ -507,31 +515,42 @@ impl Image {
                 .as_ref()
                 .map_err(|e| KrillaError::Image(self.clone(), location, e.clone()))?;
 
-            let alpha_mask = match repr {
-                Repr::Sampled(sampled) => sampled.alpha_channel.as_ref().map(|mask_data| {
-                    let soft_mask_id = soft_mask_id.unwrap();
-                    let mask_stream = FilterStreamBuilder::new_from_deflated(mask_data)
-                        .finish(&serialize_settings);
-                    let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
-                    mask_stream.write_filters(s_mask.deref_mut().deref_mut());
-                    s_mask.width(self.size().0 as i32);
-                    s_mask.height(self.size().1 as i32);
-                    s_mask.pair(
-                        Name(b"ColorSpace"),
-                        // Mask color space must be device gray -- see Table 145.
-                        DEVICE_GRAY.to_pdf_name(),
-                    );
-
-                    if self.0.interpolate {
-                        s_mask.interpolate(true);
-                    }
-
-                    s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
-                    soft_mask_id
-                }),
+            // Build the soft-mask stream. `Sampled` carries raw deflated alpha;
+            // `PngAlpha` carries still-filtered alpha embedded with a predictor.
+            let mask_stream = match repr {
+                Repr::Sampled(sampled) => sampled
+                    .alpha_channel
+                    .as_ref()
+                    .map(|d| FilterStreamBuilder::new_from_deflated(d).finish(&serialize_settings)),
+                Repr::PngAlpha(p) => Some(
+                    FilterStreamBuilder::new_from_png_idat(
+                        &p.alpha,
+                        Predictor { colors: 1, bits_per_component: 8, columns: p.columns },
+                    )
+                    .finish(&serialize_settings),
+                ),
                 // JPEG and passthrough PNG only reach this path when opaque.
                 Repr::Jpeg(_) | Repr::Png(_) => None,
             };
+            let alpha_mask = mask_stream.map(|mask_stream| {
+                let soft_mask_id = soft_mask_id.unwrap();
+                let mut s_mask = chunk.image_xobject(soft_mask_id, mask_stream.encoded_data());
+                mask_stream.write_filters(s_mask.deref_mut().deref_mut());
+                s_mask.width(self.size().0 as i32);
+                s_mask.height(self.size().1 as i32);
+                s_mask.pair(
+                    Name(b"ColorSpace"),
+                    // Mask color space must be device gray -- see Table 145.
+                    DEVICE_GRAY.to_pdf_name(),
+                );
+
+                if self.0.interpolate {
+                    s_mask.interpolate(true);
+                }
+
+                s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
+                soft_mask_id
+            });
 
             let filter_stream = match repr {
                 Repr::Sampled(s) => FilterStreamBuilder::new_from_deflated(&s.color_channel)
@@ -545,6 +564,11 @@ impl Image {
                         bits_per_component: p.bits_per_component.as_u8(),
                         columns: p.columns,
                     },
+                )
+                .finish(&serialize_settings),
+                Repr::PngAlpha(p) => FilterStreamBuilder::new_from_png_idat(
+                    &p.color,
+                    Predictor { colors: p.colors, bits_per_component: 8, columns: p.columns },
                 )
                 .finish(&serialize_settings),
             };
@@ -672,6 +696,20 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
     }))
 }
 
+/// Choose how to embed a PNG and produce its (deferred) representation:
+/// passthrough when the bytes can be reused verbatim, an alpha de-interleave for
+/// 8-bit alpha PNGs, and a full decode for everything else. `no_icc` gates
+/// palette passthrough, whose `/Indexed` color space can't carry an ICC profile.
+fn png_inner(data: Data, no_icc: bool) -> Deferred<Result<Repr, String>> {
+    match png_passthrough(data.as_ref()).filter(|repr| repr.palette.is_none() || no_icc) {
+        Some(repr) => Deferred::new(move || Ok(Repr::Png(repr))),
+        None if png_alpha_eligible(data.as_ref()) => {
+            Deferred::new(move || png_deinterleave_alpha(data.as_ref()))
+        }
+        None => Deferred::new(move || decode_png(data.as_ref())),
+    }
+}
+
 /// If `data` is a PNG that can be embedded losslessly via `FlateDecode` plus a
 /// PNG predictor, return its passthrough representation.
 ///
@@ -693,15 +731,145 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
 /// eligibility conditions guarantee no `EXPAND` transformation changes the
 /// pixels, so the [`ImageMetadata`] computed by [`png_metadata`] still matches.
 fn png_passthrough(data: &[u8]) -> Option<PngRepr> {
+    let chunks = parse_png_chunks(data)?;
+    if chunks.interlace != 0 || chunks.idat.is_empty() || chunks.width == 0 || chunks.has_trns {
+        return None;
+    }
+
+    // Map the color type to a component count and color space, allowing only the
+    // bit depths PNG defines for that type (minus 16-bit, which we decode).
+    let (colors, palette) = match chunks.color_type {
+        // Grayscale: 1, 2, 4, 8 bit.
+        0 if chunks.bit_depth <= 8 => (1, None),
+        // Truecolor (RGB): only 8 bit. 16-bit deflates poorly (high-entropy low
+        // bytes), so passing it through bloats the PDF ~10x for no speedup —
+        // decoding (which downsamples to 8-bit) is both smaller and faster.
+        2 if chunks.bit_depth == 8 => (3, None),
+        // Palette: 1, 2, 4, 8 bit. A `PLTE` chunk is mandatory; its length must
+        // be a whole number of RGB triples.
+        3 if chunks.bit_depth <= 8 => {
+            let palette = chunks.plte.filter(|p| !p.is_empty() && p.len() % 3 == 0)?;
+            (1, Some(palette))
+        }
+        // grayscale + alpha (4), RGBA (6), or any 16-bit / odd combination.
+        _ => return None,
+    };
+
+    let bits_per_component = match chunks.bit_depth {
+        1 => BitsPerComponent::One,
+        2 => BitsPerComponent::Two,
+        4 => BitsPerComponent::Four,
+        8 => BitsPerComponent::Eight,
+        _ => return None,
+    };
+
+    Some(PngRepr {
+        data: chunks.idat,
+        colors,
+        columns: chunks.width,
+        bits_per_component,
+        palette,
+    })
+}
+
+/// Whether `data` is an alpha PNG that [`png_deinterleave_alpha`] can split
+/// without a full decode: 8-bit grayscale+alpha or RGBA, non-interlaced. A cheap
+/// header peek — the heavy inflate/de-interleave happens later, off-thread.
+fn png_alpha_eligible(data: &[u8]) -> bool {
+    // IHDR is always the first chunk and its body starts 16 bytes in, so the bit
+    // depth is at byte 24, color type at 25, and interlace method at 28.
+    data.get(..8) == Some(b"\x89PNG\r\n\x1a\n".as_slice())
+        && matches!(data.get(25), Some(4 | 6))
+        && data.get(24) == Some(&8)
+        && data.get(28) == Some(&0)
+}
+
+/// Embed an alpha PNG by splitting it into a color image plus a soft mask
+/// *without un-filtering the pixels*.
+///
+/// PNG filters are per-channel — every predictor references the same channel a
+/// fixed number of bytes back — so once the IDAT is inflated we can de-interleave
+/// the still-filtered scanlines into a color stream and an alpha stream, each a
+/// valid PNG-predictor stream in its own right. PDF's `/Predictor 15` then does
+/// the un-filtering on the reader's side (`Colors = 3`/`1` for the color image,
+/// `Colors = 1` for the mask). The original per-scanline filters are preserved,
+/// so the re-deflated streams compress as well as the source PNG.
+///
+/// Only the (mandatory) inflate and re-deflate remain; un-filtering and
+/// pixel-buffer assembly are skipped. Falls back to a full decode for anything
+/// that isn't a plain 8-bit alpha PNG.
+fn png_deinterleave_alpha(data: &[u8]) -> Result<Repr, String> {
+    let Some(chunks) = parse_png_chunks(data) else {
+        return decode_png(data);
+    };
+    let color_channels: usize = match chunks.color_type {
+        4 => 1, // grayscale + alpha
+        6 => 3, // RGBA
+        _ => return decode_png(data),
+    };
+    if chunks.bit_depth != 8 || chunks.interlace != 0 || chunks.width == 0 || chunks.idat.is_empty()
+    {
+        return decode_png(data);
+    }
+
+    let width = chunks.width as usize;
+    let height = chunks.height as usize;
+    let channels = color_channels + 1;
+    let stride = 1 + width * channels;
+
+    let raw = inflate(&chunks.idat)?;
+    if raw.len() < stride.saturating_mul(height) {
+        // Truncated or unexpected layout; let the full decoder report the error.
+        return decode_png(data);
+    }
+
+    let mut color = Vec::with_capacity(height * (1 + width * color_channels));
+    let mut alpha = Vec::with_capacity(height * (1 + width));
+    for row in raw.chunks_exact(stride).take(height) {
+        // Each scanline starts with its filter byte, which applies to every
+        // channel; copy it to both split streams.
+        color.push(row[0]);
+        alpha.push(row[0]);
+        for pixel in row[1..].chunks_exact(channels) {
+            color.extend_from_slice(&pixel[..color_channels]);
+            alpha.push(pixel[color_channels]);
+        }
+    }
+
+    Ok(Repr::PngAlpha(PngAlphaRepr {
+        color: deflate_encode(&color),
+        alpha: deflate_encode(&alpha),
+        colors: color_channels as u8,
+        columns: chunks.width,
+    }))
+}
+
+/// The `IHDR`/`IDAT`/`PLTE`/`tRNS` contents needed to decide how to embed a PNG.
+struct PngChunks {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    /// The concatenated, still-compressed `IDAT` (a zlib stream).
+    idat: Vec<u8>,
+    plte: Option<Vec<u8>>,
+    has_trns: bool,
+}
+
+/// Parse a PNG's chunks far enough to choose an embedding strategy. Returns
+/// `None` if the data isn't a PNG or is truncated.
+fn parse_png_chunks(data: &[u8]) -> Option<PngChunks> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if data.get(..8)? != SIGNATURE {
         return None;
     }
 
-    // width, bit_depth, color_type, interlace_method.
-    let mut ihdr: Option<(u32, u8, u8, u8)> = None;
+    // width, height, bit_depth, color_type, interlace_method.
+    let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
     let mut idat = Vec::new();
-    let mut plte: Option<Vec<u8>> = None;
+    let mut plte = None;
+    let mut has_trns = false;
     let mut pos = 8;
 
     while pos + 8 <= data.len() {
@@ -718,11 +886,11 @@ fn png_passthrough(data: &[u8]) -> Option<PngRepr> {
         match kind {
             b"IHDR" => {
                 let width = u32::from_be_bytes(body.get(0..4)?.try_into().ok()?);
-                ihdr = Some((width, *body.get(8)?, *body.get(9)?, *body.get(12)?));
+                let height = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+                ihdr = Some((width, height, *body.get(8)?, *body.get(9)?, *body.get(12)?));
             }
             b"PLTE" => plte = Some(body.to_vec()),
-            // Color-key/palette transparency expands to an alpha mask, disqualify.
-            b"tRNS" => return None,
+            b"tRNS" => has_trns = true,
             b"IDAT" => idat.extend_from_slice(body),
             b"IEND" => break,
             _ => {}
@@ -731,39 +899,18 @@ fn png_passthrough(data: &[u8]) -> Option<PngRepr> {
         pos = body_end + 4;
     }
 
-    let (columns, bit_depth, color_type, interlace) = ihdr?;
-    if interlace != 0 || idat.is_empty() || columns == 0 {
-        return None;
-    }
+    let (width, height, bit_depth, color_type, interlace) = ihdr?;
+    Some(PngChunks { width, height, bit_depth, color_type, interlace, idat, plte, has_trns })
+}
 
-    // Map the color type to a component count and color space, allowing only the
-    // bit depths PNG defines for that type (minus 16-bit, which we decode).
-    let (colors, palette) = match color_type {
-        // Grayscale: 1, 2, 4, 8 bit.
-        0 if bit_depth <= 8 => (1, None),
-        // Truecolor (RGB): only 8 bit. 16-bit deflates poorly (high-entropy low
-        // bytes), so passing it through bloats the PDF ~10x for no speedup —
-        // decoding (which downsamples to 8-bit) is both smaller and faster.
-        2 if bit_depth == 8 => (3, None),
-        // Palette: 1, 2, 4, 8 bit. A `PLTE` chunk is mandatory; its length must
-        // be a whole number of RGB triples.
-        3 if bit_depth <= 8 => {
-            let palette = plte.filter(|p| !p.is_empty() && p.len() % 3 == 0)?;
-            (1, Some(palette))
-        }
-        // grayscale + alpha (4), RGBA (6), or any 16-bit / odd combination.
-        _ => return None,
-    };
-
-    let bits_per_component = match bit_depth {
-        1 => BitsPerComponent::One,
-        2 => BitsPerComponent::Two,
-        4 => BitsPerComponent::Four,
-        8 => BitsPerComponent::Eight,
-        _ => return None,
-    };
-
-    Some(PngRepr { data: idat, colors, columns, bits_per_component, palette })
+/// Inflate a zlib stream (a PNG `IDAT`).
+fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(data)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn jpeg_metadata(data: &[u8]) -> Result<ImageMetadata, String> {
