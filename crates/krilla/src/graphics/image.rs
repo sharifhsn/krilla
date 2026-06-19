@@ -26,13 +26,19 @@ use crate::graphics::color::DEVICE_GRAY;
 use crate::graphics::color::{cmyk, luma, rgb};
 use crate::graphics::icc::{GenericICCProfile, ICCBasedColorSpace, ICCProfile};
 use crate::serialize::SerializeContext;
-use crate::stream::{deflate_encode, FilterStreamBuilder};
+use crate::stream::{deflate_encode, FilterStreamBuilder, Predictor};
 use crate::util::{set_colorspace, Deferred, NameExt, SipHashable};
 use crate::Data;
 
 /// The number of bits per color component.
 #[derive(Debug, Hash, Eq, PartialEq, Copy, Clone)]
 pub enum BitsPerComponent {
+    /// One bit per component.
+    One,
+    /// Two bits per component.
+    Two,
+    /// Four bits per component.
+    Four,
     /// Eight bits per component.
     Eight,
     /// Sixteen bits per component.
@@ -42,6 +48,9 @@ pub enum BitsPerComponent {
 impl BitsPerComponent {
     fn as_u8(&self) -> u8 {
         match self {
+            BitsPerComponent::One => 1,
+            BitsPerComponent::Two => 2,
+            BitsPerComponent::Four => 4,
             BitsPerComponent::Eight => 8,
             BitsPerComponent::Sixteen => 16,
         }
@@ -106,9 +115,28 @@ struct JpegRepr {
     invert_cmyk: bool,
 }
 
+/// A PNG embedded losslessly via passthrough: the raw IDAT zlib stream is
+/// handed to the PDF reader as `/FlateDecode` data with a PNG predictor, so the
+/// pixels are never decoded or re-encoded.
+struct PngRepr {
+    /// The concatenated, still-compressed IDAT data (a zlib stream).
+    data: Vec<u8>,
+    /// Number of color components per pixel as seen by the predictor: 1 for
+    /// grayscale and for palette indices, 3 for RGB.
+    colors: u8,
+    /// The image width in pixels (the predictor's `/Columns`).
+    columns: u32,
+    bits_per_component: BitsPerComponent,
+    /// For palette (indexed) PNGs, the `PLTE` lookup table (RGB triples). The
+    /// image samples are indices into it, written as an `/Indexed` color space.
+    /// `None` for grayscale/RGB, which use a device color space.
+    palette: Option<Vec<u8>>,
+}
+
 enum Repr {
     Sampled(SampledRepr),
     Jpeg(JpegRepr),
+    Png(PngRepr),
 }
 
 impl Repr {
@@ -116,6 +144,7 @@ impl Repr {
         match self {
             Repr::Sampled(s) => s.bits_per_component,
             Repr::Jpeg(j) => j.bits_per_component,
+            Repr::Png(p) => p.bits_per_component,
         }
     }
 }
@@ -202,8 +231,45 @@ impl Image {
         let hash = data.as_ref().sip_hash();
         let metadata = png_metadata(data.as_ref())?;
 
+        // Embed eligible PNGs losslessly without decoding (see `png_passthrough`).
+        // The metadata computed above matches such PNGs exactly, since they need
+        // no expansion. Everything else is decoded as before.
+        let inner = match png_passthrough(data.as_ref())
+            .filter(|repr| repr.palette.is_none() || metadata.icc.is_none())
+        {
+            Some(repr) => Deferred::new(move || Ok(Repr::Png(repr))),
+            None => Deferred::new(move || decode_png(data.as_ref())),
+        };
+
         Ok(Self(Arc::new(ImageRepr {
-            inner: Deferred::new(move || decode_png(data.as_ref())),
+            inner,
+            metadata,
+            sip: hash,
+            interpolate,
+        })))
+    }
+
+    /// Create a new bitmap image from a `.png` file with a custom ICC profile.
+    #[doc(hidden)]
+    pub fn from_png_with_icc(
+        data: Data,
+        icc_profile: Option<Data>,
+        interpolate: bool,
+    ) -> Result<Image, String> {
+        let hash = data.as_ref().sip_hash();
+        let mut metadata = png_metadata(data.as_ref())?;
+        metadata.icc =
+            icc_profile.and_then(|d| get_icc_profile_type(d.as_ref(), metadata.color_space));
+
+        let inner = match png_passthrough(data.as_ref())
+            .filter(|repr| repr.palette.is_none() || metadata.icc.is_none())
+        {
+            Some(repr) => Deferred::new(move || Ok(Repr::Png(repr))),
+            None => Deferred::new(move || decode_png(data.as_ref())),
+        };
+
+        Ok(Self(Arc::new(ImageRepr {
+            inner,
             metadata,
             sip: hash,
             interpolate,
@@ -463,7 +529,8 @@ impl Image {
                     s_mask.bits_per_component(repr.bits_per_component().as_u8() as i32);
                     soft_mask_id
                 }),
-                Repr::Jpeg(_) => None,
+                // JPEG and passthrough PNG only reach this path when opaque.
+                Repr::Jpeg(_) | Repr::Png(_) => None,
             };
 
             let filter_stream = match repr {
@@ -471,6 +538,15 @@ impl Image {
                     .finish(&serialize_settings),
                 Repr::Jpeg(j) => FilterStreamBuilder::new_from_jpeg_data(j.data.as_ref())
                     .finish(&serialize_settings),
+                Repr::Png(p) => FilterStreamBuilder::new_from_png_idat(
+                    &p.data,
+                    Predictor {
+                        colors: p.colors,
+                        bits_per_component: p.bits_per_component.as_u8(),
+                        columns: p.columns,
+                    },
+                )
+                .finish(&serialize_settings),
             };
 
             let mut image_x_object = chunk.image_xobject(root_ref, filter_stream.encoded_data());
@@ -478,7 +554,14 @@ impl Image {
             image_x_object.width(self.size().0 as i32);
             image_x_object.height(self.size().1 as i32);
 
-            if let Some(icc_ref) = icc_ref {
+            if let Repr::Png(PngRepr { palette: Some(palette), .. }) = repr {
+                // Indexed (palette) image: the samples are indices into the
+                // PNG's `PLTE` table, which becomes the color lookup.
+                let hival = (palette.len() / 3).saturating_sub(1) as i32;
+                image_x_object
+                    .color_space()
+                    .indexed(Name(b"DeviceRGB"), hival, palette);
+            } else if let Some(icc_ref) = icc_ref {
                 image_x_object.pair(Name(b"ColorSpace"), icc_ref);
             } else {
                 set_colorspace(cs, image_x_object.deref_mut());
@@ -587,6 +670,100 @@ fn decode_png(data: &[u8]) -> Result<Repr, String> {
         alpha_channel,
         bits_per_component,
     }))
+}
+
+/// If `data` is a PNG that can be embedded losslessly via `FlateDecode` plus a
+/// PNG predictor, return its passthrough representation.
+///
+/// A PNG's IDAT is already a zlib stream of PNG-filtered scanlines, which is
+/// exactly what a PDF `/FlateDecode` filter with `/Predictor 15` consumes — so
+/// for eligible images we can hand the data to the reader verbatim, skipping the
+/// decode and re-encode entirely.
+///
+/// Eligible PNGs are non-interlaced and opaque (no alpha channel and no `tRNS`
+/// chunk), and one of:
+/// - grayscale at a bit depth of 1, 2, 4, or 8 (a `DeviceGray` image),
+/// - truecolor (RGB) at a bit depth of 8 (a `DeviceRGB` image),
+/// - palette/indexed at a bit depth of 1, 2, 4, or 8 (an `/Indexed` image whose
+///   `PLTE` table becomes the color lookup).
+///
+/// Everything else — alpha (handled via a separate, de-interleaved soft mask),
+/// interlacing (Adam7 reorders the scanlines), and 16-bit (Typst's decode path
+/// downsamples to 8-bit anyway) — returns `None` and is decoded as usual. The
+/// eligibility conditions guarantee no `EXPAND` transformation changes the
+/// pixels, so the [`ImageMetadata`] computed by [`png_metadata`] still matches.
+fn png_passthrough(data: &[u8]) -> Option<PngRepr> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if data.get(..8)? != SIGNATURE {
+        return None;
+    }
+
+    // width, bit_depth, color_type, interlace_method.
+    let mut ihdr: Option<(u32, u8, u8, u8)> = None;
+    let mut idat = Vec::new();
+    let mut plte: Option<Vec<u8>> = None;
+    let mut pos = 8;
+
+    while pos + 8 <= data.len() {
+        let len = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        let kind = data.get(pos + 4..pos + 8)?;
+        let body_start = pos + 8;
+        let body_end = body_start.checked_add(len)?;
+        // Each chunk's data is followed by a 4-byte CRC.
+        if body_end.checked_add(4)? > data.len() {
+            return None;
+        }
+        let body = &data[body_start..body_end];
+
+        match kind {
+            b"IHDR" => {
+                let width = u32::from_be_bytes(body.get(0..4)?.try_into().ok()?);
+                ihdr = Some((width, *body.get(8)?, *body.get(9)?, *body.get(12)?));
+            }
+            b"PLTE" => plte = Some(body.to_vec()),
+            // Color-key/palette transparency expands to an alpha mask, disqualify.
+            b"tRNS" => return None,
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+
+        pos = body_end + 4;
+    }
+
+    let (columns, bit_depth, color_type, interlace) = ihdr?;
+    if interlace != 0 || idat.is_empty() || columns == 0 {
+        return None;
+    }
+
+    // Map the color type to a component count and color space, allowing only the
+    // bit depths PNG defines for that type (minus 16-bit, which we decode).
+    let (colors, palette) = match color_type {
+        // Grayscale: 1, 2, 4, 8 bit.
+        0 if bit_depth <= 8 => (1, None),
+        // Truecolor (RGB): only 8 bit. 16-bit deflates poorly (high-entropy low
+        // bytes), so passing it through bloats the PDF ~10x for no speedup —
+        // decoding (which downsamples to 8-bit) is both smaller and faster.
+        2 if bit_depth == 8 => (3, None),
+        // Palette: 1, 2, 4, 8 bit. A `PLTE` chunk is mandatory; its length must
+        // be a whole number of RGB triples.
+        3 if bit_depth <= 8 => {
+            let palette = plte.filter(|p| !p.is_empty() && p.len() % 3 == 0)?;
+            (1, Some(palette))
+        }
+        // grayscale + alpha (4), RGBA (6), or any 16-bit / odd combination.
+        _ => return None,
+    };
+
+    let bits_per_component = match bit_depth {
+        1 => BitsPerComponent::One,
+        2 => BitsPerComponent::Two,
+        4 => BitsPerComponent::Four,
+        8 => BitsPerComponent::Eight,
+        _ => return None,
+    };
+
+    Some(PngRepr { data: idat, colors, columns, bits_per_component, palette })
 }
 
 fn jpeg_metadata(data: &[u8]) -> Result<ImageMetadata, String> {

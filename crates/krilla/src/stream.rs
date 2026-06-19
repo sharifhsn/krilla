@@ -29,7 +29,7 @@ use std::ops::DerefMut;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use pdf_writer::{Array, Dict, Name};
+use pdf_writer::{Array, Dict, Name, Null};
 
 use crate::chunk_container::ChunkContainer;
 use crate::configure::ValidationError;
@@ -208,10 +208,22 @@ impl StreamFilters {
     }
 }
 
+/// Parameters for a PNG (LZW/Flate) predictor, written as a stream's
+/// `/DecodeParms`. The predictor itself is always 15 (PNG optimum), which lets
+/// us hand a PDF reader a PNG's already-compressed, still-filtered image data
+/// verbatim.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct Predictor {
+    pub(crate) colors: u8,
+    pub(crate) bits_per_component: u8,
+    pub(crate) columns: u32,
+}
+
 pub(crate) struct FilterStreamBuilder<'a> {
     content: Cow<'a, [u8]>,
     filters: StreamFilters,
     is_binary: bool,
+    predictor: Option<Predictor>,
 }
 
 impl<'a> FilterStreamBuilder<'a> {
@@ -220,6 +232,7 @@ impl<'a> FilterStreamBuilder<'a> {
             content: Cow::Borrowed(content),
             filters: StreamFilters::None,
             is_binary: false,
+            predictor: None,
         }
     }
 
@@ -283,6 +296,19 @@ impl<'a> FilterStreamBuilder<'a> {
         filter_stream
     }
 
+    /// Build a stream from a PNG's raw IDAT data, which is already a zlib
+    /// (FlateDecode) stream of PNG-filtered scanlines. The `predictor` lets a
+    /// PDF reader reverse the PNG filtering, so the data is embedded verbatim
+    /// without decoding and re-encoding the pixels.
+    #[cfg(feature = "raster-images")]
+    pub(crate) fn new_from_png_idat(content: &'a [u8], predictor: Predictor) -> Self {
+        let mut filter_stream = Self::empty(content);
+        filter_stream.add_unapplied_filter(StreamFilter::Flate);
+        filter_stream.predictor = Some(predictor);
+
+        filter_stream
+    }
+
     pub(crate) fn finish(mut self, serialize_settings: &SerializeSettings) -> FilterStream<'a> {
         if serialize_settings.ascii_compatible
             && !self.content.is_empty()
@@ -295,6 +321,7 @@ impl<'a> FilterStreamBuilder<'a> {
         FilterStream {
             content: self.content,
             filters: self.filters,
+            predictor: self.predictor,
         }
     }
 
@@ -311,6 +338,7 @@ impl<'a> FilterStreamBuilder<'a> {
 pub(crate) struct FilterStream<'a> {
     content: Cow<'a, [u8]>,
     filters: StreamFilters,
+    predictor: Option<Predictor>,
 }
 
 impl FilterStream<'_> {
@@ -334,7 +362,44 @@ impl FilterStream<'_> {
                     .items(filters.iter().map(|f| f.to_name()).rev());
             }
         }
+
+        // A predictor applies to the (single) Flate filter. With multiple
+        // filters, `/DecodeParms` is a parallel array matching the (reversed)
+        // `/Filter` order, with `null` for the filters that take no parameters.
+        if let Some(predictor) = self.predictor {
+            match &self.filters {
+                StreamFilters::None => {}
+                StreamFilters::Single(_) => {
+                    let mut params =
+                        dict.deref_mut().insert(Name(b"DecodeParms")).dict();
+                    write_predictor(&mut params, predictor);
+                }
+                StreamFilters::Multiple(filters) => {
+                    let mut array =
+                        dict.deref_mut().insert(Name(b"DecodeParms")).array();
+                    for filter in filters.iter().rev() {
+                        match filter {
+                            StreamFilter::Flate | StreamFilter::FlateMemoized => {
+                                let mut params = array.push().dict();
+                                write_predictor(&mut params, predictor);
+                            }
+                            _ => {
+                                array.item(Null);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Write a PNG-predictor `/DecodeParms` dictionary.
+fn write_predictor(dict: &mut Dict, predictor: Predictor) {
+    dict.pair(Name(b"Predictor"), 15);
+    dict.pair(Name(b"Colors"), i32::from(predictor.colors));
+    dict.pair(Name(b"BitsPerComponent"), i32::from(predictor.bits_per_component));
+    dict.pair(Name(b"Columns"), predictor.columns as i32);
 }
 
 #[cfg_attr(feature = "comemo", comemo::memoize)]
