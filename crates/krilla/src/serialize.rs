@@ -32,6 +32,7 @@ use crate::resource;
 use crate::resource::{Resource, Resourceable};
 use crate::surface::{Location, Surface};
 use crate::text::GlyphId;
+use crate::text::type3::ColoredGlyph;
 use crate::text::{Font, FontContainer, FontIdentifier};
 use crate::util::SipHashable;
 
@@ -309,6 +310,19 @@ impl SerializeContext {
         }
     }
 
+    /// A running fingerprint of the global glyph-to-CID assignment state across
+    /// all CID fonts. If two exports have the same fingerprint at the point a
+    /// given page is drawn, that page's glyphs map to identical subset IDs, so
+    /// its previously-serialized content stream is still byte-valid and can be
+    /// reused.
+    pub fn glyph_fingerprint(&self) -> u128 {
+        let mut fp: u128 = 0;
+        for container in self.global_objects.font_map.values() {
+            fp = fp.wrapping_add(container.borrow().cid_font().state_hash());
+        }
+        fp
+    }
+
     pub(crate) fn page_infos(&self) -> &[PageInfo] {
         &self.page_infos
     }
@@ -381,17 +395,19 @@ impl SerializeContext {
         Chunk::with_settings(self.chunk_settings)
     }
 
+    /// The chunk settings (e.g. pretty-printing) that all chunks must be created
+    /// with. Used to renumber chunks off-context (e.g. in parallel) while keeping
+    /// the same flags as [`Self::new_chunk`].
+    pub(crate) fn chunk_settings(&self) -> Settings {
+        self.chunk_settings
+    }
+
     pub(crate) fn new_content(&self) -> Content {
         Content::with_settings(self.chunk_settings)
     }
 
     pub(crate) fn new_pdf_with_capacity(&self, capacity: usize) -> Pdf {
         Pdf::with_settings_and_capacity(self.chunk_settings, capacity)
-    }
-
-    #[cfg(feature = "pdf")]
-    pub(crate) fn chunk_settings(&self) -> Settings {
-        self.chunk_settings
     }
 
     #[cfg(feature = "pdf")]
@@ -638,6 +654,7 @@ impl SerializeContext {
     }
 
     pub(crate) fn register_font_identifier(&mut self, f: FontIdentifier) -> resource::Font {
+        record_font_resource(&f);
         let hash = f.sip_hash();
         if let Some(_ref) = self.cached_mappings.get(&hash) {
             resource::Font::new(*_ref)
@@ -653,6 +670,7 @@ impl SerializeContext {
         chunk_container: &mut ChunkContainer,
         cs: ColorSpace,
     ) -> MaybeDeviceColorSpace {
+        record_colorspace(&cs);
         match cs {
             ColorSpace::CieBased(CieBasedColorSpace::Srgb) => {
                 MaybeDeviceColorSpace::ColorSpace(self.register_resourceable(
@@ -679,6 +697,126 @@ impl SerializeContext {
             }
         }
     }
+
+    /// Replay a page's recorded registrations (see [`PageRegistration`]),
+    /// reproducing its glyph subset additions, ToUnicode cmap entries, and
+    /// font/colorspace resources without re-walking the page frame. Returns the
+    /// page's resource dictionary. The caller injects the cached content stream.
+    pub(crate) fn replay_registration(
+        &mut self,
+        chunk_container: &mut ChunkContainer,
+        reg: &PageRegistration,
+    ) -> crate::resource::ResourceDictionary {
+        let mut rd = crate::resource::ResourceDictionaryBuilder::new();
+        for (font, gid) in &reg.glyphs {
+            let container = self.register_font_container(font.clone());
+            container
+                .borrow_mut()
+                .add_glyph(ColoredGlyph::new(*gid, crate::graphics::color::rgb::Color::black()));
+        }
+        for (font, cid, text, location) in &reg.cmap {
+            let container = self.register_font_container(font.clone());
+            container.borrow_mut().replay_cmap(*cid, text.clone(), *location);
+        }
+        for f in &reg.fonts {
+            let r = self.register_font_identifier(f.clone());
+            rd.register_resource(r);
+        }
+        for cs in &reg.colorspaces {
+            if let MaybeDeviceColorSpace::ColorSpace(r) =
+                self.register_colorspace(chunk_container, cs.clone())
+            {
+                rd.register_resource(r);
+            }
+        }
+        rd.finish()
+    }
+}
+
+thread_local! {
+    /// Active per-page registration recorder for the current thread, if any.
+    /// Page drawing is single-threaded, so a thread-local avoids threading a
+    /// recorder through every draw call. (Deferred deflate runs on other
+    /// threads but performs no registration.)
+    static PAGE_RECORDING: RefCell<Option<PageRegistration>> =
+        const { RefCell::new(None) };
+}
+
+/// A recording of the global registrations performed while drawing one page:
+/// glyph-subset additions, ToUnicode cmap entries, and font/colorspace resource
+/// references, in first-seen order. Replaying it (see
+/// [`SerializeContext::replay_registration`]) reproduces the page's contribution
+/// to the document's global state, so the page's previously-serialized content
+/// stream can be reused without re-walking its frame.
+#[derive(Default)]
+pub struct PageRegistration {
+    glyphs: Vec<(Font, GlyphId)>,
+    cmap: Vec<(Font, u16, String, Option<Location>)>,
+    fonts: Vec<FontIdentifier>,
+    colorspaces: Vec<ColorSpace>,
+    seen_glyphs: rustc_hash::FxHashSet<(Font, u32)>,
+    seen_fonts: rustc_hash::FxHashSet<FontIdentifier>,
+    seen_cs: rustc_hash::FxHashSet<ColorSpace>,
+    /// Set when the page used a feature that cannot be replayed faithfully (e.g.
+    /// Type3/color glyphs). Such pages must not be reused.
+    unsupported: bool,
+}
+
+impl PageRegistration {
+    /// Whether the page can be safely reused via replay.
+    pub fn is_replayable(&self) -> bool {
+        !self.unsupported
+    }
+}
+
+/// Start recording per-page registrations on the current thread.
+pub fn start_page_recording() {
+    PAGE_RECORDING.with(|r| *r.borrow_mut() = Some(PageRegistration::default()));
+}
+
+/// Stop recording and return what was captured, if recording was active.
+pub fn take_page_recording() -> Option<PageRegistration> {
+    PAGE_RECORDING.with(|r| r.borrow_mut().take())
+}
+
+pub(crate) fn record_glyph(font: &Font, glyph_id: GlyphId, is_type3: bool) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if is_type3 {
+                reg.unsupported = true;
+            } else if reg.seen_glyphs.insert((font.clone(), glyph_id.to_u32())) {
+                reg.glyphs.push((font.clone(), glyph_id));
+            }
+        }
+    });
+}
+
+pub(crate) fn record_cmap(font: &Font, cid: u16, text: &str, location: Option<Location>) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            reg.cmap.push((font.clone(), cid, text.to_string(), location));
+        }
+    });
+}
+
+pub(crate) fn record_font_resource(f: &FontIdentifier) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if reg.seen_fonts.insert(f.clone()) {
+                reg.fonts.push(f.clone());
+            }
+        }
+    });
+}
+
+pub(crate) fn record_colorspace(cs: &ColorSpace) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if reg.seen_cs.insert(cs.clone()) {
+                reg.colorspaces.push(cs.clone());
+            }
+        }
+    });
 }
 
 /// Various serialization methods.

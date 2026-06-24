@@ -1163,7 +1163,6 @@ impl TagTree {
         struct_tree_ref: Ref,
     ) -> KrillaResult<Ref> {
         let root_ref = sc.new_ref();
-        let mut struct_elems = sc.new_chunk();
 
         // Keeps track of the ID of notes in the IDTree. We currently only write IDs for notes,
         // which is why we use this simple variable, but this should be refactored if we write
@@ -1172,21 +1171,34 @@ impl TagTree {
 
         let mut children_refs = vec![];
 
+        // Serialize each top-level subtree into its own chunk. This lets `finish`
+        // renumber them in parallel, which dominates serialization time for
+        // documents with large structure trees. The chunks are concatenated in
+        // order (children first, then the root document element), so the produced
+        // bytes are identical to serializing into a single chunk.
+        let mut chunks: Vec<Chunk> = vec![];
+
         for child in &self.children {
+            let mut child_chunk = sc.new_chunk();
             let serialized = child.serialize(
                 sc,
                 parent_tree_map,
                 id_tree_map,
                 root_ref,
                 &mut note_id,
-                &mut struct_elems,
+                &mut child_chunk,
             )?;
 
             if let Some(ref_) = serialized {
                 children_refs.push(ref_);
             }
+
+            if child_chunk.len() > 0 {
+                chunks.push(child_chunk);
+            }
         }
 
+        let mut struct_elems = sc.new_chunk();
         let mut struct_elem = struct_elems.indirect(root_ref).start::<StructElement>();
         struct_elem.kind(StructRole::Document);
         struct_elem.parent(struct_tree_ref);
@@ -1204,7 +1216,8 @@ impl TagTree {
         )?;
 
         struct_elem.finish();
-        chunk_container.non_stream.struct_elements = Some(struct_elems);
+        chunks.push(struct_elems);
+        chunk_container.non_stream.struct_elements = chunks;
 
         Ok(root_ref)
     }

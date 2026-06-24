@@ -1,4 +1,4 @@
-use pdf_writer::{Chunk, Finish, Name, Pdf, Ref, Str, TextStr};
+use pdf_writer::{Chunk, Finish, Name, Pdf, Ref, Settings, Str, TextStr};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use xmp_writer::{RenditionClass, XmpWriter};
@@ -42,7 +42,7 @@ pub(crate) struct NonStreamChunks {
     pub(crate) page_label_tree: Option<(Ref, Chunk)>,
     pub(crate) destination_profiles: Option<(Ref, Chunk)>,
     pub(crate) struct_tree_root: Option<(Ref, Chunk)>,
-    pub(crate) struct_elements: Option<Chunk>,
+    pub(crate) struct_elements: Vec<Chunk>,
     pub(crate) page_labels: Chunk,
     pub(crate) annotations: Chunk,
     pub(crate) color_spaces: Chunk,
@@ -80,7 +80,7 @@ impl ChunkContainer {
                 page_label_tree: None,
                 destination_profiles: None,
                 struct_tree_root: None,
-                struct_elements: None,
+                struct_elements: vec![],
                 page_labels: sc.new_chunk(),
                 annotations: sc.new_chunk(),
                 color_spaces: sc.new_chunk(),
@@ -136,10 +136,34 @@ impl ChunkContainer {
             pdf.set_binary_marker(b"AAAA")
         }
 
-        // Write the chunks in all the fields.
-        self.visit(sc, &mut |chunk| {
-            chunk.renumber_into(&mut pdf, |old| remapper[&old]);
-        })?;
+        // Collect all chunks in write order, then renumber them in parallel.
+        // Renumbering rewrites every indirect reference in a chunk's bytes and
+        // dominates `finish` for documents with large structure trees; it is
+        // independent per chunk given the (already-computed) `remapper`.
+        // Concatenating with `extend` preserves the write order, so the produced
+        // bytes are identical to a sequential renumber.
+        let mut chunks: Vec<&Chunk> = Vec::new();
+        self.visit(sc, &mut |chunk| chunks.push(chunk))?;
+        // Renumber into chunks with the document's settings (NOT `Chunk::renumber`,
+        // which uses `Settings::default()` — pretty-printing on — and would change
+        // the output bytes).
+        let settings: Settings = sc.chunk_settings();
+        let renumber = |chunk: &Chunk| {
+            let mut out = Chunk::with_settings_and_capacity(settings, chunk.len());
+            chunk.renumber_into(&mut out, |old| remapper[&old]);
+            out
+        };
+        #[cfg(feature = "rayon")]
+        let renumbered: Vec<Chunk> = {
+            use rayon::prelude::*;
+            chunks.par_iter().map(|&c| renumber(c)).collect()
+        };
+        #[cfg(not(feature = "rayon"))]
+        let renumbered: Vec<Chunk> = chunks.iter().map(|&c| renumber(c)).collect();
+        drop(chunks);
+        for chunk in &renumbered {
+            pdf.extend(chunk);
+        }
 
         let missing_title = self.metadata.as_ref().is_none_or(|m| m.title.is_none());
 
@@ -355,12 +379,24 @@ pub(crate) struct EmbeddedPdfChunk {
 }
 
 /// Visits all chunks in a type.
+///
+/// The lifetime is threaded explicitly (rather than using `impl FnMut(&Chunk)`)
+/// so callers can collect the borrowed chunks into a `Vec<&Chunk>` — e.g. to
+/// renumber them in parallel.
 trait Visit {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()>;
+    fn visit<'a>(
+        &'a self,
+        sc: &mut SerializeContext,
+        f: &mut dyn FnMut(&'a Chunk),
+    ) -> KrillaResult<()>;
 }
 
 impl Visit for EmbeddedPdfChunk {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(
+        &'a self,
+        sc: &mut SerializeContext,
+        f: &mut dyn FnMut(&'a Chunk),
+    ) -> KrillaResult<()> {
         // Now, we have a chunk that contains everything we need to fully embed the PDF, including
         // the pages we wanted to extract into, as well as all their dependencies. The
         // problem is: during the document creation, we already assigned references to the
@@ -386,23 +422,23 @@ impl Visit for EmbeddedPdfChunk {
 }
 
 impl Visit for ChunkContainer {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
-        self.non_stream.visit(sc, f)?;
-        self.mixed.visit(sc, f)?;
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
+        self.non_stream.visit(sc, &mut *f)?;
+        self.mixed.visit(sc, &mut *f)?;
         self.streams.visit(sc, f)?;
         Ok(())
     }
 }
 
 impl Visit for StreamChunks {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
-        self.fonts.visit(sc, f)?;
-        self.shading_functions.visit(sc, f)?;
-        self.patterns.visit(sc, f)?;
-        self.pages.visit(sc, f)?;
-        self.embedded_files.visit(sc, f)?;
-        self.icc_profiles.visit(sc, f)?;
-        self.x_objects.visit(sc, f)?;
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
+        self.fonts.visit(sc, &mut *f)?;
+        self.shading_functions.visit(sc, &mut *f)?;
+        self.patterns.visit(sc, &mut *f)?;
+        self.pages.visit(sc, &mut *f)?;
+        self.embedded_files.visit(sc, &mut *f)?;
+        self.icc_profiles.visit(sc, &mut *f)?;
+        self.x_objects.visit(sc, &mut *f)?;
         self.images.visit(sc, f)?;
 
         Ok(())
@@ -410,7 +446,7 @@ impl Visit for StreamChunks {
 }
 
 impl Visit for MixedChunks {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         self.embedded_pdfs.visit(sc, f)?;
 
         Ok(())
@@ -418,24 +454,24 @@ impl Visit for MixedChunks {
 }
 
 impl Visit for NonStreamChunks {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
-        self.page_tree.visit(sc, f)?;
-        self.outline.visit(sc, f)?;
-        self.page_label_tree.visit(sc, f)?;
-        self.destination_profiles.visit(sc, f)?;
-        self.struct_tree_root.visit(sc, f)?;
-        self.struct_elements.visit(sc, f)?;
-        self.page_labels.visit(sc, f)?;
-        self.annotations.visit(sc, f)?;
-        self.color_spaces.visit(sc, f)?;
-        self.destinations.visit(sc, f)?;
-        self.ext_g_states.visit(sc, f)?;
-        self.resource_dictionaries.visit(sc, f)?;
-        self.masks.visit(sc, f)?;
-        self.fonts.visit(sc, f)?;
-        self.shading_functions.visit(sc, f)?;
-        self.patterns.visit(sc, f)?;
-        self.pages.visit(sc, f)?;
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
+        self.page_tree.visit(sc, &mut *f)?;
+        self.outline.visit(sc, &mut *f)?;
+        self.page_label_tree.visit(sc, &mut *f)?;
+        self.destination_profiles.visit(sc, &mut *f)?;
+        self.struct_tree_root.visit(sc, &mut *f)?;
+        self.struct_elements.visit(sc, &mut *f)?;
+        self.page_labels.visit(sc, &mut *f)?;
+        self.annotations.visit(sc, &mut *f)?;
+        self.color_spaces.visit(sc, &mut *f)?;
+        self.destinations.visit(sc, &mut *f)?;
+        self.ext_g_states.visit(sc, &mut *f)?;
+        self.resource_dictionaries.visit(sc, &mut *f)?;
+        self.masks.visit(sc, &mut *f)?;
+        self.fonts.visit(sc, &mut *f)?;
+        self.shading_functions.visit(sc, &mut *f)?;
+        self.patterns.visit(sc, &mut *f)?;
+        self.pages.visit(sc, &mut *f)?;
         self.embedded_files.visit(sc, f)?;
 
         Ok(())
@@ -443,14 +479,14 @@ impl Visit for NonStreamChunks {
 }
 
 impl Visit for Chunk {
-    fn visit(&self, _: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, _: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         f(self);
         Ok(())
     }
 }
 
 impl Visit for Option<Chunk> {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         if let Some(chunk) = self {
             chunk.visit(sc, f)?;
         }
@@ -459,7 +495,7 @@ impl Visit for Option<Chunk> {
 }
 
 impl Visit for Option<(Ref, Chunk)> {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         if let Some((_, chunk)) = self {
             chunk.visit(sc, f)?;
         }
@@ -468,21 +504,21 @@ impl Visit for Option<(Ref, Chunk)> {
 }
 
 impl<T: Visit + Send + Sync + 'static> Visit for Deferred<T> {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         self.wait().visit(sc, f)
     }
 }
 
 impl<T: Visit> Visit for KrillaResult<T> {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         self.as_ref().map_err(|e| e.clone())?.visit(sc, f)
     }
 }
 
 impl<T: Visit> Visit for Vec<T> {
-    fn visit(&self, sc: &mut SerializeContext, f: &mut impl FnMut(&Chunk)) -> KrillaResult<()> {
+    fn visit<'a>(&'a self, sc: &mut SerializeContext, f: &mut dyn FnMut(&'a Chunk)) -> KrillaResult<()> {
         for field in self {
-            field.visit(sc, f)?;
+            field.visit(sc, &mut *f)?;
         }
         Ok(())
     }
