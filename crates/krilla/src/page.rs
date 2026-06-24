@@ -269,6 +269,75 @@ impl<'a> Page<'a> {
 
     /// A shorthand for `std::mem::drop`.
     pub fn finish(self) {}
+
+    /// The current global glyph-to-CID assignment fingerprint. See
+    /// [`crate::SerializeContext::glyph_fingerprint`].
+    pub fn glyph_fingerprint(&self) -> u128 {
+        self.sc.glyph_fingerprint()
+    }
+
+    /// The raw (uncompressed) content-stream bytes drawn onto this page.
+    ///
+    /// Only meaningful after the page's [`Surface`] has been finished. Used by
+    /// incremental-export callers to cache per-page content across recompiles.
+    pub fn content_stream(&self) -> &[u8] {
+        &self.page_stream.content
+    }
+
+    /// The bounding box of this page's drawn content (after finishing).
+    pub fn content_bbox(&self) -> Rect {
+        self.page_stream.bbox
+    }
+
+    /// Reuse a previously-serialized page without re-walking its frame. Replays
+    /// the page's recorded registrations (glyph subset, cmap, font/colorspace
+    /// resources) to reproduce the document's global state and the page's
+    /// resource dictionary, then injects the cached content stream. Avoids both
+    /// the frame walk and content emission. Must not be called for a page that
+    /// drew sub-streams (masks/patterns/XObjects), annotations, or tags.
+    pub fn reuse_cached(
+        &mut self,
+        registration: &crate::serialize::PageRegistration,
+        content: Vec<u8>,
+        bbox: Rect,
+    ) {
+        let rd = self.sc.replay_registration(self.chunk_container, registration);
+        self.page_stream = Stream::new(content, bbox, vec![], rd, false);
+    }
+
+    /// Like [`Self::reuse_cached`], but for a TAGGED page whose surface has
+    /// already been drawn in a "draw-skip" pass (which produced the correct
+    /// marked-content IDs and `num_mcids` but no glyph/path content). Replays
+    /// the recorded registrations to rebuild the resource dictionary and injects
+    /// the cached content stream, while PRESERVING the surface-set `num_mcids`
+    /// so the page's struct-parent is registered correctly on drop.
+    pub fn reuse_cached_tagged(
+        &mut self,
+        registration: &crate::serialize::PageRegistration,
+        content: Vec<u8>,
+        bbox: Rect,
+    ) {
+        let rd = self.sc.replay_registration(self.chunk_container, registration);
+        self.page_stream.content = content;
+        self.page_stream.bbox = bbox;
+        self.page_stream.resource_dictionary = rd;
+        // `num_mcids` is intentionally left untouched: it was set by the
+        // draw-skip surface's `finish_fn` and must survive to `Page::drop`.
+    }
+
+    /// Whether this page's content references only "simple" resources — fonts
+    /// and color spaces — and thus has no separately-drawn sub-streams
+    /// (XObjects, patterns, shadings, soft masks). Such pages can be safely
+    /// reused from a cache, because reproducing their global registration state
+    /// reproduces all the objects their content stream refers to.
+    pub fn is_simple(&self) -> bool {
+        let rd = &self.page_stream.resource_dictionary;
+        rd.x_objects.len() == 0
+            && rd.patterns.len() == 0
+            && rd.shadings.len() == 0
+            && rd.ext_g_states.len() == 0
+            && !self.page_stream.uses_mask
+    }
 }
 
 pub(crate) fn page_root_transform(height: f32) -> Transform {

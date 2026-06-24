@@ -118,7 +118,7 @@ impl FontContainer {
 
     #[inline]
     pub(crate) fn add_glyph(&mut self, glyph: ColoredGlyph) -> (FontIdentifier, PDFGlyph) {
-        if let Some(e) = self
+        let res = if let Some(e) = self
             .cid_cache
             .get(&glyph.glyph_id.to_u32())
             .or_else(|| self.type3_cache.get(&glyph.to_owned()))
@@ -135,7 +135,26 @@ impl FontContainer {
             let res = (identifier, PDFGlyph::Type3(gid));
             self.type3_cache.insert(glyph.to_owned(), res.clone());
             res
-        }
+        };
+        // Record for incremental reuse (no-op unless recording is active). Type3
+        // glyphs can't be replayed, so they flag the page as non-reusable.
+        crate::serialize::record_glyph(
+            &self.font,
+            glyph.glyph_id,
+            matches!(res.1, PDFGlyph::Type3(_)),
+        );
+        res
+    }
+
+    /// Replay a recorded ToUnicode cmap entry onto the CID font (used during
+    /// incremental page reuse).
+    pub(crate) fn replay_cmap(
+        &mut self,
+        cid: u16,
+        text: String,
+        location: Option<crate::surface::Location>,
+    ) {
+        self.cid_font.set_codepoints(cid, text, location);
     }
 }
 

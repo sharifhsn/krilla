@@ -782,7 +782,10 @@ impl TagGroup {
         struct_elems: &mut Chunk,
     ) -> KrillaResult<Reference> {
         let elem_ref = sc.new_ref();
-        let mut children_refs = vec![];
+        // Most groups have only a handful of children; keep them on the stack to
+        // avoid a heap allocation per struct element (there can be tens of
+        // thousands in a large tagged document).
+        let mut children_refs: SmallVec<[Reference; 4]> = SmallVec::new();
 
         for child in &self.children {
             let serialized = child.serialize(
@@ -1222,7 +1225,7 @@ impl TagTree {
 fn serialize_children(
     sc: &mut SerializeContext,
     parent_ref: Ref,
-    children_refs: Vec<Reference>,
+    children_refs: impl IntoIterator<Item = Reference>,
     parent_tree_map: &mut HashMap<IdentifierType, Ref>,
     struct_elem: &mut StructElement,
 ) -> KrillaResult<()> {

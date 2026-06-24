@@ -114,6 +114,11 @@ pub(crate) struct CIDFont {
     /// The widths of the glyphs, _indexed by their CID_.
     widths: Vec<f32>,
     is_empty: bool,
+    /// An order-sensitive running hash of the `(glyph_id, cid)` assignments, in
+    /// the order glyphs were first seen. Lets callers detect whether the subset
+    /// glyph-ID mapping has changed since a previous export (used for
+    /// incremental content reuse).
+    state_hash: u128,
 }
 
 impl CIDFont {
@@ -129,7 +134,13 @@ impl CIDFont {
             widths,
             font,
             is_empty: true,
+            state_hash: 0,
         }
+    }
+
+    /// A running hash of this font's glyph-ID-to-CID assignment order.
+    pub(crate) fn state_hash(&self) -> u128 {
+        self.state_hash
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -164,6 +175,11 @@ impl CIDFont {
         if new_id as usize >= self.widths.len() {
             self.widths
                 .push(self.font.advance_width(glyph_id).unwrap_or(0.0));
+            // Fold the new (glyph_id, cid) assignment into the running state
+            // hash, order-sensitively.
+            let payload = ((glyph_id.to_u32() as u128) << 16) | new_id as u128;
+            self.state_hash = (self.state_hash.wrapping_mul(0x0000_0100_0000_01b3))
+                ^ payload.wrapping_add(0x9e37_79b9_7f4a_7c15);
         }
 
         new_id
@@ -176,6 +192,7 @@ impl CIDFont {
 
     #[inline]
     pub(crate) fn set_codepoints(&mut self, cid: Cid, text: String, location: Option<Location>) {
+        crate::serialize::record_cmap(&self.font, cid, &text, location);
         self.cmap_entries.insert(cid, (text, location));
     }
 
