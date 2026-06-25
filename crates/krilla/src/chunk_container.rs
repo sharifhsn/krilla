@@ -111,13 +111,28 @@ impl ChunkContainer {
         // easier down the road.
         //
         // It also allows us to estimate the capacity we will need for the new PDF.
+        //
+        // When `no_renumber` is set we keep each object's original reference (an
+        // identity remap) and skip the renumbering pass below; this writes a valid
+        // but non-monotonically-numbered PDF much faster on large object graphs.
+        let no_renumber = sc.serialize_settings().no_renumber;
         self.visit(sc, &mut |chunk| {
             for object_ref in chunk.refs() {
-                let existing = remapper.insert(object_ref, remapped_ref.bump());
+                let mapped = if no_renumber {
+                    object_ref
+                } else {
+                    remapped_ref.bump()
+                };
+                let existing = remapper.insert(object_ref, mapped);
                 debug_assert!(existing.is_none());
             }
             chunks_byte_len += chunk.len();
         })?;
+        if no_renumber {
+            // New objects written below (info dict, metadata, catalog) must get
+            // fresh references that don't collide with the kept originals.
+            remapped_ref = sc.cur_ref;
+        }
 
         // Chunk length is not an exact number because the length might change as we renumber,
         // so we add a bit of a padding by multiplying with 1.1. The 200 is additional padding
@@ -137,9 +152,17 @@ impl ChunkContainer {
         }
 
         // Write the chunks in all the fields.
-        self.visit(sc, &mut |chunk| {
-            chunk.renumber_into(&mut pdf, |old| remapper[&old]);
-        })?;
+        if no_renumber {
+            // Append the chunk bytes verbatim (keeping their original refs); no
+            // per-object byte re-scan needed.
+            self.visit(sc, &mut |chunk| {
+                pdf.extend(chunk);
+            })?;
+        } else {
+            self.visit(sc, &mut |chunk| {
+                chunk.renumber_into(&mut pdf, |old| remapper[&old]);
+            })?;
+        }
 
         let missing_title = self.metadata.as_ref().is_none_or(|m| m.title.is_none());
 

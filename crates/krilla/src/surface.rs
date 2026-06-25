@@ -131,6 +131,12 @@ impl<'a> Surface<'a> {
         self.stroke.as_ref()
     }
 
+    /// The current global glyph-to-CID assignment fingerprint. See
+    /// [`SerializeContext::glyph_fingerprint`].
+    pub fn glyph_fingerprint(&self) -> u128 {
+        self.sc.glyph_fingerprint()
+    }
+
     /// Draw a path using the currently active fill and/or stroke.
     pub fn draw_path(&mut self, path: &Path) {
         if self.fill.is_some() || self.stroke.is_some() {

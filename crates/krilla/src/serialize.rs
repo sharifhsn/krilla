@@ -32,6 +32,7 @@ use crate::resource;
 use crate::resource::{Resource, Resourceable};
 use crate::surface::{Location, Surface};
 use crate::text::GlyphId;
+use crate::text::type3::ColoredGlyph;
 use crate::text::{Font, FontContainer, FontIdentifier};
 use crate::util::SipHashable;
 
@@ -116,6 +117,21 @@ pub struct SerializeSettings {
     /// just use the default function which doesn't render them at all. If you do want this, it
     /// is recommended that you use the function provided by the `krilla-svg` crate.
     pub render_svg_glyph_fn: RenderSvgGlyphFn,
+    /// Whether to skip the final object-renumbering pass.
+    ///
+    /// By default (`false`), krilla compacts object references into a
+    /// monotonically increasing, write-order numbering at `finish` time. This is
+    /// not required for a valid PDF — it just makes the output cleaner — but it
+    /// re-scans every object's bytes to rewrite references, which dominates
+    /// serialization time for documents with very large object graphs (e.g. big
+    /// tagged structure trees).
+    ///
+    /// Setting this to `true` writes objects with their original (creation-order)
+    /// reference numbers and skips the renumbering pass entirely, producing a
+    /// valid but non-monotonically-numbered PDF. The output bytes differ from the
+    /// default (the reference numbers are different), so only enable this when you
+    /// don't need byte-stable output.
+    pub no_renumber: bool,
 }
 
 pub type RenderSvgGlyphFn = fn(&[u8], rgb::Color, GlyphId, (f32, f32), &mut Surface) -> Option<()>;
@@ -148,6 +164,7 @@ impl Default for SerializeSettings {
             configuration: Configuration::default(),
             enable_tagging: true,
             render_svg_glyph_fn: |_, _, _, _, _| None,
+            no_renumber: false,
         }
     }
 }
@@ -307,6 +324,19 @@ impl SerializeContext {
             limits: Limits::new(),
             validation_store: ValidationStore::new(),
         }
+    }
+
+    /// A running fingerprint of the global glyph-to-CID assignment state across
+    /// all CID fonts. If two exports have the same fingerprint at the point a
+    /// given page is drawn, that page's glyphs map to identical subset IDs, so
+    /// its previously-serialized content stream is still byte-valid and can be
+    /// reused.
+    pub fn glyph_fingerprint(&self) -> u128 {
+        let mut fp: u128 = 0;
+        for container in self.global_objects.font_map.values() {
+            fp = fp.wrapping_add(container.borrow().cid_font().state_hash());
+        }
+        fp
     }
 
     pub(crate) fn page_infos(&self) -> &[PageInfo] {
@@ -638,6 +668,7 @@ impl SerializeContext {
     }
 
     pub(crate) fn register_font_identifier(&mut self, f: FontIdentifier) -> resource::Font {
+        record_font_resource(&f);
         let hash = f.sip_hash();
         if let Some(_ref) = self.cached_mappings.get(&hash) {
             resource::Font::new(*_ref)
@@ -653,6 +684,7 @@ impl SerializeContext {
         chunk_container: &mut ChunkContainer,
         cs: ColorSpace,
     ) -> MaybeDeviceColorSpace {
+        record_colorspace(&cs);
         match cs {
             ColorSpace::CieBased(CieBasedColorSpace::Srgb) => {
                 MaybeDeviceColorSpace::ColorSpace(self.register_resourceable(
@@ -679,6 +711,126 @@ impl SerializeContext {
             }
         }
     }
+
+    /// Replay a page's recorded registrations (see [`PageRegistration`]),
+    /// reproducing its glyph subset additions, ToUnicode cmap entries, and
+    /// font/colorspace resources without re-walking the page frame. Returns the
+    /// page's resource dictionary. The caller injects the cached content stream.
+    pub(crate) fn replay_registration(
+        &mut self,
+        chunk_container: &mut ChunkContainer,
+        reg: &PageRegistration,
+    ) -> crate::resource::ResourceDictionary {
+        let mut rd = crate::resource::ResourceDictionaryBuilder::new();
+        for (font, gid) in &reg.glyphs {
+            let container = self.register_font_container(font.clone());
+            container
+                .borrow_mut()
+                .add_glyph(ColoredGlyph::new(*gid, crate::graphics::color::rgb::Color::black()));
+        }
+        for (font, cid, text, location) in &reg.cmap {
+            let container = self.register_font_container(font.clone());
+            container.borrow_mut().replay_cmap(*cid, text.clone(), *location);
+        }
+        for f in &reg.fonts {
+            let r = self.register_font_identifier(f.clone());
+            rd.register_resource(r);
+        }
+        for cs in &reg.colorspaces {
+            if let MaybeDeviceColorSpace::ColorSpace(r) =
+                self.register_colorspace(chunk_container, cs.clone())
+            {
+                rd.register_resource(r);
+            }
+        }
+        rd.finish()
+    }
+}
+
+thread_local! {
+    /// Active per-page registration recorder for the current thread, if any.
+    /// Page drawing is single-threaded, so a thread-local avoids threading a
+    /// recorder through every draw call. (Deferred deflate runs on other
+    /// threads but performs no registration.)
+    static PAGE_RECORDING: RefCell<Option<PageRegistration>> =
+        const { RefCell::new(None) };
+}
+
+/// A recording of the global registrations performed while drawing one page:
+/// glyph-subset additions, ToUnicode cmap entries, and font/colorspace resource
+/// references, in first-seen order. Replaying it (see
+/// [`SerializeContext::replay_registration`]) reproduces the page's contribution
+/// to the document's global state, so the page's previously-serialized content
+/// stream can be reused without re-walking its frame.
+#[derive(Default)]
+pub struct PageRegistration {
+    glyphs: Vec<(Font, GlyphId)>,
+    cmap: Vec<(Font, u16, String, Option<Location>)>,
+    fonts: Vec<FontIdentifier>,
+    colorspaces: Vec<ColorSpace>,
+    seen_glyphs: rustc_hash::FxHashSet<(Font, u32)>,
+    seen_fonts: rustc_hash::FxHashSet<FontIdentifier>,
+    seen_cs: rustc_hash::FxHashSet<ColorSpace>,
+    /// Set when the page used a feature that cannot be replayed faithfully (e.g.
+    /// Type3/color glyphs). Such pages must not be reused.
+    unsupported: bool,
+}
+
+impl PageRegistration {
+    /// Whether the page can be safely reused via replay.
+    pub fn is_replayable(&self) -> bool {
+        !self.unsupported
+    }
+}
+
+/// Start recording per-page registrations on the current thread.
+pub fn start_page_recording() {
+    PAGE_RECORDING.with(|r| *r.borrow_mut() = Some(PageRegistration::default()));
+}
+
+/// Stop recording and return what was captured, if recording was active.
+pub fn take_page_recording() -> Option<PageRegistration> {
+    PAGE_RECORDING.with(|r| r.borrow_mut().take())
+}
+
+pub(crate) fn record_glyph(font: &Font, glyph_id: GlyphId, is_type3: bool) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if is_type3 {
+                reg.unsupported = true;
+            } else if reg.seen_glyphs.insert((font.clone(), glyph_id.to_u32())) {
+                reg.glyphs.push((font.clone(), glyph_id));
+            }
+        }
+    });
+}
+
+pub(crate) fn record_cmap(font: &Font, cid: u16, text: &str, location: Option<Location>) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            reg.cmap.push((font.clone(), cid, text.to_string(), location));
+        }
+    });
+}
+
+pub(crate) fn record_font_resource(f: &FontIdentifier) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if reg.seen_fonts.insert(f.clone()) {
+                reg.fonts.push(f.clone());
+            }
+        }
+    });
+}
+
+pub(crate) fn record_colorspace(cs: &ColorSpace) {
+    PAGE_RECORDING.with(|r| {
+        if let Some(reg) = r.borrow_mut().as_mut() {
+            if reg.seen_cs.insert(cs.clone()) {
+                reg.colorspaces.push(cs.clone());
+            }
+        }
+    });
 }
 
 /// Various serialization methods.
@@ -873,13 +1025,16 @@ impl SerializeContext {
                 let mut parent_tree = tree.parent_tree();
                 let mut tree_nums = parent_tree.nums();
 
+                // All per-page MCID list objects share one chunk, to avoid
+                // allocating a fresh chunk per page (there is one entry per page).
+                let mut lists_chunk = self.new_chunk();
+
                 for (index, struct_parent) in struct_parents.iter().enumerate() {
                     match *struct_parent {
                         StructParentElement::Page(page_index, num_mcids) => {
-                            let mut list_chunk = self.new_chunk();
                             let list_ref = self.new_ref();
 
-                            let mut refs = list_chunk.indirect(list_ref).array();
+                            let mut refs = lists_chunk.indirect(list_ref).array();
 
                             for mcid in 0..num_mcids {
                                 let rci = PageTagIdentifier::new(page_index, mcid);
@@ -892,7 +1047,6 @@ impl SerializeContext {
 
                             refs.finish();
 
-                            sub_chunks.push(list_chunk);
                             tree_nums.insert(index as i32, list_ref);
                         }
                         StructParentElement::Annotation(ai) => {
@@ -913,6 +1067,10 @@ impl SerializeContext {
 
                 tree_nums.finish();
                 parent_tree.finish();
+
+                if lists_chunk.len() > 0 {
+                    sub_chunks.push(lists_chunk);
+                }
             }
 
             if !id_tree_map.is_empty() {
